@@ -1,27 +1,28 @@
 """
-Train and evaluate day-ahead load forecasting models.
+Train and evaluate day-ahead load forecasting models for one or all
+supported grid operators (PJM East + 4 European TSOs).
 
-Models compared:
+Models compared per region:
 
-* **Persistence-24** — tomorrow's hour h = today's hour h. The simplest
-  honest baseline.
-* **Persistence-168** — same hour one week ago. Captures the weekly
-  cycle (weekday vs weekend).
+* **Persistence-24** — tomorrow's hour h = today's hour h.
+* **Persistence-168** — same hour one week ago.
 * **Ridge regression** — linear model over the engineered features.
-* **XGBoost** — gradient boosting, the industry workhorse for tabular
-  load forecasting.
+* **XGBoost** — gradient boosting, the industry workhorse.
 
 Run from the project root::
 
-    python -m src.train
+    python -m src.train                # all regions
+    python -m src.train --region DE    # one region
 
-Produces models/*.joblib|json, reports/metrics.json and three charts.
+Artifacts per region: models/<REG>_*.{joblib,json},
+reports/test_predictions_<REG>.csv, reports/sample_weeks_<REG>.png,
+reports/mae_by_hour_<REG>.png. Shared: reports/metrics.json.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
-import shutil
 from pathlib import Path
 
 import joblib
@@ -37,7 +38,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 
 from src.data import (
-    DEFAULT_CSV,
+    REGIONS,
     TARGET,
     add_features,
     chronological_split,
@@ -60,34 +61,14 @@ def metrics_dict(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
     }
 
 
-def ensure_data() -> None:
-    """Copy the CSV from the kagglehub cache if data/ is empty."""
-    if DEFAULT_CSV.exists():
-        return
-    try:
-        import kagglehub
+def train_region(region: str) -> dict:
+    cfg = REGIONS[region]
+    print(f"\n{'=' * 64}\nRegion: {region} — {cfg['name']}\n{'=' * 64}")
 
-        cache = Path(kagglehub.dataset_download("robikscube/hourly-energy-consumption"))
-        shutil.copy2(cache / "PJME_hourly.csv", DEFAULT_CSV)
-        print(f"Dataset copied to {DEFAULT_CSV}")
-    except Exception as exc:  # pragma: no cover
-        raise RuntimeError(
-            "data/PJME_hourly.csv not found and kagglehub download failed. "
-            "Download it manually from "
-            "https://www.kaggle.com/datasets/robikscube/hourly-energy-consumption"
-        ) from exc
-
-
-def main() -> None:
-    MODELS_DIR.mkdir(exist_ok=True)
-    REPORTS_DIR.mkdir(exist_ok=True)
-    ensure_data()
-
-    print("Loading and engineering features ...")
-    df = add_features(load_series())
-    train, test = chronological_split(df)
+    df = add_features(load_series(region))
+    train, test = chronological_split(df, cfg["test_start"])
     feats = feature_columns(df)
-    print(f"  rows: train={len(train)}, test={len(test)}; features: {len(feats)}")
+    print(f"  rows: train={len(train)}, test={len(test)}")
     print(f"  train: {train['datetime'].min()} .. {train['datetime'].max()}")
     print(f"  test:  {test['datetime'].min()} .. {test['datetime'].max()}")
 
@@ -104,7 +85,6 @@ def main() -> None:
         predictions[name] = pred
 
     # --- Ridge -------------------------------------------------------------
-    print("\nTraining Ridge ...")
     scaler = StandardScaler().fit(X_train)
     ridge = Ridge(alpha=1.0, random_state=SEED)
     ridge.fit(scaler.transform(X_train), y_train)
@@ -113,7 +93,6 @@ def main() -> None:
     predictions["ridge"] = pred
 
     # --- XGBoost ------------------------------------------------------------
-    print("Training XGBoost ...")
     model = xgb.XGBRegressor(
         objective="reg:squarederror",
         n_estimators=600,
@@ -129,43 +108,55 @@ def main() -> None:
     results["xgboost"] = metrics_dict(y_test, pred)
     predictions["xgboost"] = pred
 
-    # --- report -------------------------------------------------------------
-    print(f"\n{'Model':<18} {'MAE, MW':>9} {'RMSE, MW':>9} {'MAPE, %':>8} {'R2':>7}")
+    print(f"\n  {'Model':<18} {'MAE, MW':>9} {'RMSE, MW':>9} {'MAPE, %':>8} {'R2':>7}")
     for name, m in results.items():
-        print(f"{name:<18} {m['mae_mw']:>9.0f} {m['rmse_mw']:>9.0f} "
+        print(f"  {name:<18} {m['mae_mw']:>9.0f} {m['rmse_mw']:>9.0f} "
               f"{m['mape_pct']:>8.2f} {m['r2']:>7.4f}")
 
+    # --- COVID note for European regions (test includes spring 2020) ------
+    extras: dict[str, float] = {}
+    if region != "PJME":
+        err = np.abs(predictions["xgboost"] - y_test)
+        dt = test["datetime"]
+        covid = (dt >= "2020-03-15") & (dt < "2020-06-01")
+        if covid.any():
+            extras["xgboost_mae_covid_spring_2020"] = float(err[covid].mean())
+            extras["xgboost_mae_rest_of_test"] = float(err[~covid].mean())
+            print(f"  COVID spring 2020: XGBoost MAE "
+                  f"{extras['xgboost_mae_covid_spring_2020']:.0f} MW vs "
+                  f"{extras['xgboost_mae_rest_of_test']:.0f} MW on the rest")
+
     # --- save artifacts -------------------------------------------------------
-    joblib.dump({"scaler": scaler, "model": ridge}, MODELS_DIR / "ridge.joblib")
-    model.save_model(MODELS_DIR / "xgboost.json")
-    with open(MODELS_DIR / "features.json", "w", encoding="utf-8") as f:
-        json.dump(feats, f, indent=2)
+    joblib.dump({"scaler": scaler, "model": ridge},
+                MODELS_DIR / f"{region}_ridge.joblib")
+    model.save_model(MODELS_DIR / f"{region}_xgboost.json")
 
     test_out = test[["datetime", TARGET]].copy()
     for name, pred in predictions.items():
         test_out[name] = pred
-    test_out.to_csv(REPORTS_DIR / "test_predictions.csv", index=False)
+    test_out.to_csv(REPORTS_DIR / f"test_predictions_{region}.csv", index=False)
 
-    with open(REPORTS_DIR / "metrics.json", "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "task": "day-ahead hourly load forecast, PJME region",
-                "test_period": {
-                    "start": str(test["datetime"].min()),
-                    "end": str(test["datetime"].max()),
-                    "n_hours": int(len(test)),
-                },
-                "results": results,
-            },
-            f, ensure_ascii=False, indent=2,
-        )
+    plot_region(region, cfg, test_out)
 
-    # --- charts ----------------------------------------------------------------
-    # 1. Sample summer week + winter week
+    return {
+        "name": cfg["name"],
+        "test_period": {
+            "start": str(test["datetime"].min()),
+            "end": str(test["datetime"].max()),
+            "n_hours": int(len(test)),
+        },
+        "results": results,
+        **({"covid_impact": extras} if extras else {}),
+    }
+
+
+def plot_region(region: str, cfg: dict, test_out: pd.DataFrame) -> None:
+    # 1. Sample summer + winter weeks
+    summer, winter = cfg["sample_weeks"]
     fig, axes = plt.subplots(2, 1, figsize=(13, 8))
     for ax, (start, title) in zip(axes, [
-        ("2017-07-17", "Летняя неделя (пик кондиционирования)"),
-        ("2018-01-15", "Зимняя неделя"),
+        (summer, f"{cfg['name']}: летняя неделя"),
+        (winter, f"{cfg['name']}: зимняя неделя"),
     ]):
         lo = pd.Timestamp(start)
         hi = lo + pd.Timedelta(days=7)
@@ -180,37 +171,47 @@ def main() -> None:
         ax.legend()
         ax.grid(alpha=0.3)
     plt.tight_layout()
-    plt.savefig(REPORTS_DIR / "sample_weeks.png", dpi=120)
+    plt.savefig(REPORTS_DIR / f"sample_weeks_{region}.png", dpi=120)
     plt.close(fig)
 
     # 2. MAE by hour of day
-    test_out["hour"] = test_out["datetime"].dt.hour
+    hours = test_out["datetime"].dt.hour
     fig, ax = plt.subplots(figsize=(11, 5))
     for name in ["persistence_24h", "ridge", "xgboost"]:
-        by_hour = (test_out[name] - test_out[TARGET]).abs().groupby(
-            test_out["hour"]).mean()
+        by_hour = (test_out[name] - test_out[TARGET]).abs().groupby(hours).mean()
         ax.plot(by_hour.index, by_hour.values, marker="o", label=name)
-    ax.set_title("MAE по часам суток (тестовый период)")
-    ax.set_xlabel("Час")
+    ax.set_title(f"{cfg['name']}: MAE по часам суток")
+    ax.set_xlabel("Час (локальное время)")
     ax.set_ylabel("MAE, МВт")
     ax.legend()
     ax.grid(alpha=0.3)
     plt.tight_layout()
-    plt.savefig(REPORTS_DIR / "mae_by_hour.png", dpi=120)
+    plt.savefig(REPORTS_DIR / f"mae_by_hour_{region}.png", dpi=120)
     plt.close(fig)
 
-    # 3. Feature importance (XGBoost gain)
-    importance = pd.Series(
-        model.feature_importances_, index=feats
-    ).sort_values(ascending=True).tail(12)
-    fig, ax = plt.subplots(figsize=(9, 5))
-    importance.plot.barh(ax=ax)
-    ax.set_title("XGBoost: важность признаков")
-    plt.tight_layout()
-    plt.savefig(REPORTS_DIR / "feature_importance.png", dpi=120)
-    plt.close(fig)
 
-    print(f"\nArtifacts -> {MODELS_DIR} and {REPORTS_DIR}")
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--region", choices=[*REGIONS, "all"], default="all")
+    args = parser.parse_args()
+
+    MODELS_DIR.mkdir(exist_ok=True)
+    REPORTS_DIR.mkdir(exist_ok=True)
+
+    regions = list(REGIONS) if args.region == "all" else [args.region]
+
+    metrics_path = REPORTS_DIR / "metrics.json"
+    all_metrics: dict = {}
+    if metrics_path.exists():
+        with open(metrics_path, encoding="utf-8") as f:
+            all_metrics = json.load(f)
+
+    for region in regions:
+        all_metrics[region] = train_region(region)
+
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump(all_metrics, f, ensure_ascii=False, indent=2)
+    print(f"\nMetrics for {len(all_metrics)} region(s) -> {metrics_path}")
 
 
 if __name__ == "__main__":

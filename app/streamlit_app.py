@@ -1,15 +1,15 @@
 """
-Streamlit demo: day-ahead hourly load forecast, PJME region.
+Streamlit demo: day-ahead hourly load forecast for 5 grid operators
+(PJM East + Germany, France, Spain, Great Britain).
 
 Loads precomputed test-period predictions (run ``python -m src.train``
-first), lets the user pick any day in the test range and compare the
-24-hour forecast profile against the actual load.
+first), lets the user pick an operator and any day in its test range,
+and compares the 24-hour forecast profile against the actual load.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -25,36 +25,58 @@ MODEL_LABELS = {
     "xgboost": "XGBoost",
 }
 
+REGION_FLAGS = {
+    "PJME": "🇺🇸", "DE": "🇩🇪", "FR": "🇫🇷", "ES": "🇪🇸", "GB": "🇬🇧",
+}
+
 
 @st.cache_data
-def load_artifacts() -> tuple[dict, pd.DataFrame]:
+def load_metrics() -> dict:
     with open(REPORTS_DIR / "metrics.json", encoding="utf-8") as f:
-        metrics = json.load(f)
-    preds = pd.read_csv(REPORTS_DIR / "test_predictions.csv",
-                        parse_dates=["datetime"])
-    return metrics, preds
+        return json.load(f)
+
+
+@st.cache_data
+def load_predictions(region: str) -> pd.DataFrame:
+    return pd.read_csv(
+        REPORTS_DIR / f"test_predictions_{region}.csv", parse_dates=["datetime"]
+    )
 
 
 def main() -> None:
     st.set_page_config(page_title="Energy Load Forecast", page_icon="⚡",
                        layout="wide")
-    st.title("⚡ Day-ahead прогноз энергопотребления (PJM East)")
+    st.title("⚡ Day-ahead прогноз энергопотребления")
     st.caption(
-        "Почасовой прогноз нагрузки на сутки вперёд. Только признаки, "
-        "доступные на момент прогноза: лаги ≥ 24 ч и календарь."
+        "Один пайплайн — пять энергосистем: PJM East (США), Германия, "
+        "Франция, Испания, Великобритания. Только признаки, доступные "
+        "на момент прогноза: лаги ≥ 24 ч и календарь."
     )
 
     if not (REPORTS_DIR / "metrics.json").exists():
         st.error("Артефакты не найдены. Сначала запустите: `python -m src.train`")
         st.stop()
 
-    metrics, preds = load_artifacts()
+    metrics = load_metrics()
+
+    region = st.selectbox(
+        "Энергосистема",
+        options=list(metrics),
+        format_func=lambda r: f"{REGION_FLAGS.get(r, '')} {r} — {metrics[r]['name']}",
+    )
+    info = metrics[region]
+    preds = load_predictions(region)
 
     # --- summary table -----------------------------------------------------
-    st.subheader("Метрики на тестовом периоде (2017-01 — 2018-08)")
+    period = info["test_period"]
+    st.subheader(
+        f"Метрики: {info['name']} "
+        f"({period['start'][:10]} — {period['end'][:10]}, "
+        f"{period['n_hours']:,} часов)"
+    )
     rows = []
     for key, label in MODEL_LABELS.items():
-        m = metrics["results"][key]
+        m = info["results"][key]
         rows.append({
             "Модель": label,
             "MAE, МВт": round(m["mae_mw"]),
@@ -64,22 +86,36 @@ def main() -> None:
         })
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
 
-    best = metrics["results"]["xgboost"]
-    naive = metrics["results"]["persistence_24h"]
+    best = info["results"]["xgboost"]
+    naive = info["results"]["persistence_24h"]
     gain = (naive["mae_mw"] - best["mae_mw"]) / naive["mae_mw"] * 100
     st.success(
-        f"XGBoost снижает MAE на **{gain:.0f}%** относительно наивного прогноза "
-        f"— в отличие от дневных котировок акций, нагрузка энергосистемы "
-        f"предсказуема: у неё сильная суточная и недельная сезонность."
+        f"XGBoost снижает MAE на **{gain:.0f}%** относительно наивного "
+        f"прогноза — нагрузка энергосистемы предсказуема: у неё сильная "
+        f"суточная и недельная сезонность."
     )
+
+    if "covid_impact" in info:
+        c = info["covid_impact"]
+        st.warning(
+            f"**Эффект COVID-19:** весной 2020 (15.03–31.05, локдауны) MAE "
+            f"XGBoost — {c['xgboost_mae_covid_spring_2020']:,.0f} МВт против "
+            f"{c['xgboost_mae_rest_of_test']:,.0f} МВт на остальном тесте. "
+            f"Модель, обученная на «нормальном» прошлом, не могла предвидеть "
+            f"структурный сдвиг потребления."
+        )
 
     # --- day picker -----------------------------------------------------------
     st.subheader("Профиль нагрузки на выбранные сутки")
     min_d = preds["datetime"].min().date()
     max_d = preds["datetime"].max().date()
+    default_day = pd.Timestamp(info["test_period"]["start"]).date() + pd.Timedelta(
+        days=200).to_pytimedelta()
+    if not (min_d <= default_day <= max_d):
+        default_day = min_d
     picked = st.date_input(
         "Дата (из тестового периода)",
-        value=date(2017, 7, 19),
+        value=default_day,
         min_value=min_d,
         max_value=max_d,
     )
@@ -97,11 +133,9 @@ def main() -> None:
     )
 
     chart_cols = ["load_mw"] + models
-    chart = day[chart_cols].rename(
-        columns={"load_mw": "Факт", **MODEL_LABELS})
+    chart = day[chart_cols].rename(columns={"load_mw": "Факт", **MODEL_LABELS})
     st.line_chart(chart)
 
-    # daily errors
     cols = st.columns(len(models)) if models else []
     for col, model in zip(cols, models):
         mae = (day[model] - day["load_mw"]).abs().mean()
@@ -109,9 +143,8 @@ def main() -> None:
 
     # --- static charts ------------------------------------------------------
     with st.expander("Типичные недели и анализ ошибок"):
-        st.image(str(REPORTS_DIR / "sample_weeks.png"))
-        st.image(str(REPORTS_DIR / "mae_by_hour.png"))
-        st.image(str(REPORTS_DIR / "feature_importance.png"))
+        st.image(str(REPORTS_DIR / f"sample_weeks_{region}.png"))
+        st.image(str(REPORTS_DIR / f"mae_by_hour_{region}.png"))
 
 
 if __name__ == "__main__":

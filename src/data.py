@@ -1,45 +1,155 @@
 """
 Data loading and feature engineering for day-ahead load forecasting.
 
-Task formulation
-----------------
-At the end of day D the grid operator forecasts the load for every hour
-of day D+1. This puts a hard constraint on the features: when predicting
-hour ``t`` of tomorrow, ONLY data observed up to the end of today may be
-used. We enforce this by allowing nothing more recent than a 24-hour lag:
+Supported grid operators / regions
+----------------------------------
+* ``PJME``  — PJM East, USA (Kaggle, robikscube/hourly-energy-consumption)
+* ``DE``    — Germany   (ENTSO-E via Open Power System Data)
+* ``FR``    — France    (ENTSO-E via OPSD)
+* ``ES``    — Spain     (ENTSO-E via OPSD)
+* ``GB``    — Great Britain (ENTSO-E via OPSD)
 
-* lag features: load at t-24h, t-48h, t-72h, t-168h (same hour last week)
-* rolling statistics computed over windows that END at t-24h
+European data comes from the OPSD ``time_series_60min`` package — a
+single CSV with all countries. On first use it is downloaded once
+(~190 MB), filtered down to the load columns (~a few MB) and cached in
+``data/opsd_load_filtered.csv``.
+
+Timestamps are converted to LOCAL time per region before computing
+calendar features: the daily load cycle follows local clocks, not UTC.
+
+Task formulation (same for every region)
+----------------------------------------
+At the end of day D the operator forecasts the load for every hour of
+day D+1, so nothing fresher than a 24-hour lag is allowed as a feature:
+
+* lag features: load at t-24h, t-48h, t-72h, t-168h
+* rolling statistics over windows that END at t-24h
 * calendar features (hour, day of week, month) — known in advance
 
-Violating this constraint (e.g. using a 1-hour lag) would make the
-metrics look better while making the model useless in production —
-the classic time-series leakage mistake.
+Violating this constraint (e.g. a 1-hour lag) would make the metrics
+look better while making the model useless in production.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CSV = ROOT / "data" / "PJME_hourly.csv"
+DATA_DIR = ROOT / "data"
 
 TARGET = "load_mw"
-TEST_START = "2017-01-01"  # ~1.5 years of test data (dataset ends 2018-08)
-
 LAGS_H = [24, 48, 72, 168]
 ROLL_WINDOWS_H = [24, 168]
 
+OPSD_URL = (
+    "https://data.open-power-system-data.org/time_series/"
+    "2020-10-06/time_series_60min_singleindex.csv"
+)
+OPSD_CACHE = DATA_DIR / "opsd_load_filtered.csv"
 
-def load_series(csv_path: Path = DEFAULT_CSV) -> pd.DataFrame:
-    """Load the PJM hourly CSV into a clean, sorted, deduplicated frame."""
+REGIONS: dict[str, dict[str, Any]] = {
+    "PJME": {
+        "name": "PJM East (США)",
+        "source": "kaggle",
+        "test_start": "2017-01-01",
+        "sample_weeks": ("2017-07-17", "2018-01-15"),
+    },
+    "DE": {
+        "name": "Германия",
+        "source": "opsd",
+        "column": "DE_load_actual_entsoe_transparency",
+        "tz": "Europe/Berlin",
+        "test_start": "2019-10-01",
+        "sample_weeks": ("2020-07-13", "2020-01-13"),
+    },
+    "FR": {
+        "name": "Франция",
+        "source": "opsd",
+        "column": "FR_load_actual_entsoe_transparency",
+        "tz": "Europe/Paris",
+        "test_start": "2019-10-01",
+        "sample_weeks": ("2020-07-13", "2020-01-13"),
+    },
+    "ES": {
+        "name": "Испания",
+        "source": "opsd",
+        "column": "ES_load_actual_entsoe_transparency",
+        "tz": "Europe/Madrid",
+        "test_start": "2019-10-01",
+        "sample_weeks": ("2020-07-13", "2020-01-13"),
+    },
+    "GB": {
+        "name": "Великобритания",
+        "source": "opsd",
+        "column": "GB_GBN_load_actual_entsoe_transparency",
+        "tz": "Europe/London",
+        "test_start": "2019-10-01",
+        "sample_weeks": ("2020-07-13", "2020-01-13"),
+    },
+}
+
+
+# --------------------------------------------------------------------------
+# Source-specific loaders
+# --------------------------------------------------------------------------
+
+def _load_pjme() -> pd.DataFrame:
+    """PJME from the Kaggle dataset (auto-download via kagglehub)."""
+    csv_path = DATA_DIR / "PJME_hourly.csv"
+    if not csv_path.exists():
+        import shutil
+
+        import kagglehub
+
+        cache = Path(kagglehub.dataset_download(
+            "robikscube/hourly-energy-consumption"))
+        DATA_DIR.mkdir(exist_ok=True)
+        shutil.copy2(cache / "PJME_hourly.csv", csv_path)
+
     df = pd.read_csv(csv_path)
-    dt_col, load_col = df.columns[0], df.columns[1]
-    df = df.rename(columns={dt_col: "datetime", load_col: TARGET})
+    df = df.rename(columns={df.columns[0]: "datetime", df.columns[1]: TARGET})
     df["datetime"] = pd.to_datetime(df["datetime"])
+    return df
+
+
+def _ensure_opsd_cache() -> None:
+    """Download the OPSD 60-min package once, keep only load columns."""
+    if OPSD_CACHE.exists():
+        return
+    DATA_DIR.mkdir(exist_ok=True)
+    print(f"Downloading OPSD time series (~190 MB, one time) ...\n  {OPSD_URL}")
+    df = pd.read_csv(
+        OPSD_URL,
+        usecols=lambda c: c == "utc_timestamp"
+        or c.endswith("_load_actual_entsoe_transparency"),
+        low_memory=False,
+    )
+    df.to_csv(OPSD_CACHE, index=False)
+    print(f"  cached -> {OPSD_CACHE} ({OPSD_CACHE.stat().st_size // 1024} KB)")
+
+
+def _load_opsd(column: str, tz: str) -> pd.DataFrame:
+    """One country's load series from the cached OPSD file, in local time."""
+    _ensure_opsd_cache()
+    df = pd.read_csv(OPSD_CACHE, usecols=["utc_timestamp", column])
+    df = df.rename(columns={column: TARGET})
+    ts = pd.to_datetime(df["utc_timestamp"], utc=True)
+    # local clock drives the daily cycle; drop tz info after conversion
+    df["datetime"] = ts.dt.tz_convert(tz).dt.tz_localize(None)
+    return df[["datetime", TARGET]]
+
+
+def load_series(region: str = "PJME") -> pd.DataFrame:
+    """Load a clean, sorted, deduplicated hourly series for a region."""
+    cfg = REGIONS[region]
+    if cfg["source"] == "kaggle":
+        df = _load_pjme()
+    else:
+        df = _load_opsd(cfg["column"], cfg["tz"])
     df = (
         df.dropna()
         .drop_duplicates(subset="datetime", keep="last")
@@ -48,6 +158,10 @@ def load_series(csv_path: Path = DEFAULT_CSV) -> pd.DataFrame:
     )
     return df
 
+
+# --------------------------------------------------------------------------
+# Features and split (region-independent)
+# --------------------------------------------------------------------------
 
 def add_features(df: pd.DataFrame) -> pd.DataFrame:
     """Add leakage-free lag, rolling and calendar features."""
@@ -84,7 +198,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
 
 
 def chronological_split(
-    df: pd.DataFrame, test_start: str = TEST_START
+    df: pd.DataFrame, test_start: str
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Train strictly before ``test_start``, test from it onward."""
     cutoff = pd.Timestamp(test_start)
