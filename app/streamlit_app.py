@@ -49,9 +49,9 @@ def main() -> None:
                        layout="wide")
     st.title("⚡ Day-ahead прогноз энергопотребления")
     st.caption(
-        "Один пайплайн — пять энергосистем: PJM East (США), Германия, "
-        "Франция, Испания, Великобритания. Только признаки, доступные "
-        "на момент прогноза: лаги ≥ 24 ч и календарь."
+        "Один пайплайн — шесть энергосистем: ЕЭС России, Германия, "
+        "Испания, Франция, PJM East (США), Великобритания. Только "
+        "признаки, доступные на момент прогноза: лаги ≥ 24 ч и календарь."
     )
 
     if not (REPORTS_DIR / "metrics.json").exists():
@@ -60,10 +60,17 @@ def main() -> None:
 
     metrics = load_metrics()
 
+    # regions ranked from the most predictable to the hardest
+    regions_ranked = sorted(
+        metrics, key=lambda r: metrics[r]["results"]["xgboost"]["mape_pct"]
+    )
     region = st.selectbox(
-        "Энергосистема",
-        options=list(metrics),
-        format_func=lambda r: f"{REGION_FLAGS.get(r, '')} {r} — {metrics[r]['name']}",
+        "Энергосистема (от самой предсказуемой к самой сложной)",
+        options=regions_ranked,
+        format_func=lambda r: (
+            f"{REGION_FLAGS.get(r, '')} {r} — {metrics[r]['name']}"
+            f" · XGBoost MAPE {metrics[r]['results']['xgboost']['mape_pct']:.2f}%"
+        ),
     )
     info = metrics[region]
     preds = load_predictions(region)

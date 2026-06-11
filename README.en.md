@@ -31,7 +31,7 @@ out-of-time: PJME — 2017-01…2018-08, Europe — 2019-10…2020-09
 
 | Region | Naive-24h MAPE | Ridge MAPE | **XGBoost MAPE** | MAE cut vs naive |
 |---|---|---|---|---|
-| 🇷🇺 UES of Russia | 1.28% | 1.03% | **0.85%** | −32% |
+| 🇷🇺 UES of Russia | 1.27% | 1.02% | **0.84%** | −33% |
 | 🇩🇪 Germany | 7.75% | 4.14% | **2.88%** | **−64%** |
 | 🇪🇸 Spain | 5.98% | 3.72% | **3.21%** | −49% |
 | 🇫🇷 France | 5.58% | 4.07% | **3.74%** | −34% |
@@ -43,7 +43,7 @@ Full metrics (MAE/RMSE/MAPE/R² for all models) live in
 
 **Findings more interesting than the averages:**
 
-* **The UES of Russia is the most predictable grid** (MAPE 0.85%), and
+* **The UES of Russia is the most predictable grid** (MAPE 0.84%), and
   it is a scale effect: a ~125 GW system spread across 11 time zones.
   Aggregation over a huge territory smooths both weather variation and
   the daily profile, so the relative error collapses. The same effect
