@@ -149,10 +149,55 @@ def main() -> None:
         mae = (day[model] - day["load_mw"]).abs().mean()
         col.metric(MODEL_LABELS[model], f"MAE {mae:,.0f} МВт")
 
-    # --- static charts ------------------------------------------------------
-    with st.expander("Типичные недели и анализ ошибок"):
-        st.image(str(REPORTS_DIR / f"sample_weeks_{region}.png"))
-        st.image(str(REPORTS_DIR / f"mae_by_hour_{region}.png"))
+    # --- dynamic error analysis ----------------------------------------------
+    # computed live from test predictions: reacts to the picked date
+    # and the selected models (the old version showed static PNGs)
+    st.subheader("Анализ ошибок")
+    model_cols = models if models else ["xgboost"]
+    rename = {"load_mw": "Факт", **MODEL_LABELS}
+
+    tab_week, tab_hour, tab_month = st.tabs([
+        "Неделя вокруг выбранной даты",
+        "MAE по часам суток",
+        "MAE по месяцам",
+    ])
+
+    with tab_week:
+        week_lo = pd.Timestamp(picked) - pd.Timedelta(days=3)
+        week_hi = pd.Timestamp(picked) + pd.Timedelta(days=4)
+        wmask = (preds["datetime"] >= week_lo) & (preds["datetime"] < week_hi)
+        week_df = preds.loc[wmask].set_index("datetime")[["load_mw", *model_cols]]
+        st.line_chart(week_df.rename(columns=rename))
+        st.caption(
+            "Окно ±3 дня вокруг даты, выбранной выше: видно суточный цикл "
+            "и провал выходных."
+        )
+
+    with tab_hour:
+        hours = preds["datetime"].dt.hour
+        by_hour = pd.DataFrame({
+            rename[m]: (preds[m] - preds["load_mw"]).abs().groupby(hours).mean()
+            for m in model_cols
+        })
+        by_hour.index.name = "Час (локальное время)"
+        st.line_chart(by_hour)
+        st.caption(
+            "Средняя абсолютная ошибка каждого часа суток за весь тестовый "
+            "период. Утренний и вечерний подъёмы нагрузки обычно самые "
+            "трудные для прогноза."
+        )
+
+    with tab_month:
+        months = preds["datetime"].dt.strftime("%Y-%m")
+        by_month = pd.DataFrame({
+            rename[m]: (preds[m] - preds["load_mw"]).abs().groupby(months).mean()
+            for m in model_cols
+        })
+        st.bar_chart(by_month)
+        st.caption(
+            "MAE по месяцам теста — сезонность ошибки: зима обычно хуже "
+            "лета. Для европейских систем виден всплеск COVID-весны 2020."
+        )
 
 
 if __name__ == "__main__":
