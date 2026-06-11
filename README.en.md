@@ -1,8 +1,9 @@
 # ⚡ Energy Load Forecast
 
-> Day-ahead hourly load forecasting for five power grids: PJM East (US),
-> Germany, France, Spain, Great Britain. One pipeline, XGBoost vs naive
-> baselines — and here, unlike with stocks, ML wins.
+> Day-ahead hourly load forecasting for six power grids: PJM East (US),
+> Germany, France, Spain, Great Britain and the Unified Energy System
+> of Russia. One pipeline, XGBoost vs naive baselines — and here,
+> unlike with stocks, ML wins.
 
 [Русская версия →](README.md)
 
@@ -23,16 +24,18 @@ useless in production.
 
 ## Results
 
-The same pipeline is trained on five power systems. Tests are strictly
+The same pipeline is trained on six power systems. Tests are strictly
 out-of-time: PJME — 2017-01…2018-08, Europe — 2019-10…2020-09
-(including the COVID spring, see below).
+(including the COVID spring, see below), Russia — 2025-06…2026-06
+(the freshest data in the project).
 
 | Region | Naive-24h MAPE | Ridge MAPE | **XGBoost MAPE** | MAE cut vs naive |
 |---|---|---|---|---|
-| 🇺🇸 PJM East | 7.32% | 6.32% | **5.99%** | −18% |
+| 🇷🇺 UES of Russia | 1.28% | 1.03% | **0.85%** | −32% |
 | 🇩🇪 Germany | 7.75% | 4.14% | **2.88%** | **−64%** |
-| 🇫🇷 France | 5.58% | 4.07% | **3.74%** | −34% |
 | 🇪🇸 Spain | 5.98% | 3.72% | **3.21%** | −49% |
+| 🇫🇷 France | 5.58% | 4.07% | **3.74%** | −34% |
+| 🇺🇸 PJM East | 7.32% | 6.32% | **5.99%** | −18% |
 | 🇬🇧 Great Britain | 7.23% | **6.00%** | 6.30% | −16% |
 
 Full metrics (MAE/RMSE/MAPE/R² for all models) live in
@@ -40,10 +43,15 @@ Full metrics (MAE/RMSE/MAPE/R² for all models) live in
 
 **Findings more interesting than the averages:**
 
-* **Germany is the most predictable grid** (MAPE 2.88%): a rigid
-  industrial weekly rhythm. Notably, persistence-168h ("same as last
-  week", 4.57%) beats persistence-24h (7.75%) there — the only region
-  where the weekly cycle matters more than the daily one.
+* **The UES of Russia is the most predictable grid** (MAPE 0.85%), and
+  it is a scale effect: a ~125 GW system spread across 11 time zones.
+  Aggregation over a huge territory smooths both weather variation and
+  the daily profile, so the relative error collapses. The same effect
+  works in reverse: the smaller the system, the higher the MAPE.
+* **Germany is the most predictable grid in Europe** (MAPE 2.88%): a
+  rigid industrial weekly rhythm. Notably, persistence-168h ("same as
+  last week", 4.57%) beats persistence-24h (7.75%) there — the only
+  region where the weekly cycle matters more than the daily one.
 * **In Great Britain Ridge beat XGBoost** (6.00% vs 6.30%). This
   happens: with strong weather dependence and no weather features, a
   linear model overfits spurious patterns less. Boosting doesn't always
@@ -97,13 +105,30 @@ ML to time series.
   filtered to load columns and cached (~20 MB). Timestamps are converted
   to each grid's local time — the daily cycle follows local clocks,
   not UTC.
+* **UES of Russia:** open operational data of the
+  [System Operator of the UES](https://www.so-ups.ru/functioning/ees/ees-indicators/ees-gen-consump-hour/)
+  ("Hourly generation and consumption"), 2021 — yesterday. The site
+  offers no ready-made CSV, so the project includes a polite scraper,
+  `src/fetch_ru.py`: a 0.5 s delay between requests (per their
+  robots.txt) and an incremental, resumable cache. Timestamps are
+  Moscow time (Russia has had no DST since 2014).
+
+**Getting fresher European data.** The OPSD package is frozen at
+September 2020. Two routes to current data: (1) the
+[Energy-Charts API](https://api.energy-charts.info/) by Fraunhofer ISE —
+public, no registration, CC BY 4.0; (2) the official
+[ENTSO-E Transparency API](https://transparency.entsoe.eu/) — free token
+after registration (+ [entsoe-py](https://github.com/EnergieID/entsoe-py)).
+Either plugs into `src/data.py` as a new source alongside the existing
+three.
 
 ## Layout
 
 ```
 energy-load-forecast/
 ├── src/
-│   ├── data.py        # 5 regions, leakage-free features, chronological split
+│   ├── data.py        # 6 regions, leakage-free features, chronological split
+│   ├── fetch_ru.py    # SO UES (Russia) data scraper
 │   └── train.py       # baselines + Ridge + XGBoost per region
 ├── app/
 │   └── streamlit_app.py   # demo: pick a grid and a day, compare vs actual
@@ -120,8 +145,9 @@ python -m venv .venv
 .\.venv\Scripts\activate          # Windows
 pip install -r requirements.txt
 
-python -m src.train                  # all 5 grids (~5 min on CPU)
-python -m src.train --region DE      # or a single one
+python -m src.fetch_ru               # Russia data (~25 min, one time)
+python -m src.train                  # all 6 grids (~5 min on CPU)
+python -m src.train --region RU      # or a single one
 streamlit run app/streamlit_app.py
 ```
 
@@ -143,5 +169,7 @@ Code — MIT. PJM data comes from the
 [Hourly Energy Consumption](https://www.kaggle.com/datasets/robikscube/hourly-energy-consumption)
 dataset ([robikscube](https://www.kaggle.com/robikscube), original source
 PJM Interconnection). European data — [Open Power System Data](https://open-power-system-data.org/)
-(original source ENTSO-E Transparency Platform). All data is distributed
-under the terms of the respective sources.
+(original source ENTSO-E Transparency Platform). Russian data — open
+operational data of the [System Operator of the UES](https://www.so-ups.ru/)
+(not included in the repo; collected by the scraper). All data is
+distributed under the terms of the respective sources.

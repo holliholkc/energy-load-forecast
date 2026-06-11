@@ -27,6 +27,7 @@ MODEL_LABELS = {
 
 REGION_FLAGS = {
     "PJME": "🇺🇸", "DE": "🇩🇪", "FR": "🇫🇷", "ES": "🇪🇸", "GB": "🇬🇧",
+    "RU": "🇷🇺",
 }
 
 

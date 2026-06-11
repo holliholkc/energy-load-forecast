@@ -90,6 +90,12 @@ REGIONS: dict[str, dict[str, Any]] = {
         "test_start": "2019-10-01",
         "sample_weeks": ("2020-07-13", "2020-01-13"),
     },
+    "RU": {
+        "name": "ЕЭС России",
+        "source": "so_ups",
+        "test_start": "2025-06-01",
+        "sample_weeks": ("2025-07-14", "2026-01-12"),
+    },
 }
 
 
@@ -143,11 +149,29 @@ def _load_opsd(column: str, tz: str) -> pd.DataFrame:
     return df[["datetime", TARGET]]
 
 
+def _load_ru() -> pd.DataFrame:
+    """UES of Russia load, scraped from so-ups.ru (see src/fetch_ru.py).
+
+    Timestamps are Moscow time already (no DST in Russia since 2014),
+    so no timezone conversion is needed.
+    """
+    csv_path = DATA_DIR / "ru_load.csv"
+    if not csv_path.exists():
+        raise FileNotFoundError(
+            "data/ru_load.csv not found. Collect it first with:\n"
+            "    python -m src.fetch_ru"
+        )
+    df = pd.read_csv(csv_path, parse_dates=["datetime"])
+    return df[["datetime", "load_mw"]]
+
+
 def load_series(region: str = "PJME") -> pd.DataFrame:
     """Load a clean, sorted, deduplicated hourly series for a region."""
     cfg = REGIONS[region]
     if cfg["source"] == "kaggle":
         df = _load_pjme()
+    elif cfg["source"] == "so_ups":
+        df = _load_ru()
     else:
         df = _load_opsd(cfg["column"], cfg["tz"])
     df = (
